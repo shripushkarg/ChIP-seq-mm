@@ -1,0 +1,7 @@
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - deeptools=3.5.5
+  - "numpy<2"
+  - samtools=1.21

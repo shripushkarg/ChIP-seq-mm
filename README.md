@@ -1,38 +1,56 @@
-# ChIP-seq
+# Mouse ChIP-seq pipeline
 
-## Methods
+A Snakemake workflow for single-end ChIP-seq with input controls, built for a RUNX1 experiment on GRCm39.
 
-FastQC v0.11.9 will be used to assess the quality of raw sequencing reads. Quality metrics, including sequence quality, GC content, length distribution, and possible contamination, are to be analyzed. Trimming of sequencing reads will be performed using Trimmomatic v0.39 on FASTQ files, using the provided adapter file. The following parameters are to be applied: ILLUMINACLIP:{adapters}:2:30:10 LEADING:3 TRAILING:3 SLIDINGWINDOW:4:15. The mouse reference genome (GRCm39) should be indexed using Bowtie2 v2.4.2. FASTQ files will be aligned to the reference genome using Bowtie2, and SAM files will be automatically converted to BAM format using Samtools within the same command. The annotation file is mouse vM34 from gencode.  
+```
+FASTQ -> fastp -> bowtie2 -> filter and deduplicate -> HOMER peaks vs input -> blacklist filter -> reproducible peaks -> annotation, motifs
+                                 -> bigWig, fingerprint, correlation, TSS profile, FRiP, MultiQC
+```
 
-Sorted and indexed BAM files will be generated using Samtools v1.12, which provide efficient downstream analysis. Samtools flagstat provide quick quality checks on alignments. BAM files will be converted to bigWig format using Deeptools' bamcoverage utility for downstream analysis and visualization. The default parameters should be used for this conversion. MultiQC should be utilized for compiling QC data. HOMER will be employed for peak calling with the findPeaks command, comparing RUNX1 replicates with INP control samples. The makeTagDir command will be used for each sample prior to peak calling, utilizing default parameters. HOMER-specific output will be converted to BED format using the pos2bed utility.
+## Run it
 
-Reproducible peaks will be identified using Bedtools' intersect command and filtered against hg38 blacklist regions to remove signal-artifact regions. Peaks will be annotated to genomic features using HOMER's annotatePeaks.pl command, with default parameters and provided GTF file.
-HOMER's findMotifsGenome.pl command will be used for motif finding in reproducible peaks, to identify enriched motifs. Deeptools' multiBigWigSummary and plotCorrelation utilities will generate heatmaps of Pearson correlation values between samples. Visualizations will be created using bigWig files and the UCSC Table Browser's gene coordinates BED file. Deeptools' computeMatrix and plotProfile utilities provide signal coverage plots across gene bodies, using default parameters for both commands.
+1. Install Snakemake 8 or later: `conda create -n snakemake -c conda-forge -c bioconda "snakemake>=8" pandas`
+2. List your samples in `config/samples.csv`. Each IP sample names its input sample in `control`.
+3. Check the genome, blacklist and cutoffs in `config/config.yaml`.
+4. Preview, then run:
 
-## Questions to Address
+```bash
+./run_pipeline.sh --cores 16 --dry-run
+./run_pipeline.sh --cores 16
+```
 
-1. Briefly remark on the quality of the sequencing reads and the alignment statistics, make sure to specifically mention the following:
-  - Are there any concerning aspects of the quality control of your sequencing reads?
-  - Are there any concerning aspects of the quality control related to alignment?
-  - Based on all of your quality control, will you exclude any samples from further analysis?
-2. After QC, generate a “fingerprint” plot (see deeptools utility) and a heatmap plot of correlation values between samples.
-  - Briefly remark on the plots and what they indicates to you in terms of the experiment.
-3. After performing peak calling analysis, generating a set of reproducible peaks and filtering peaks from blacklisted regions, answer the following:
-  - How many peaks are present in each of the replicates?
-  - How many peaks are present in your set of reproducible peaks? What strategy did you use to determine “reproducible” peaks?
-  - How many peaks remain after filtering out peaks overlapping blacklisted regions?
-4. After performing motif analysis and gene enrichment on the peak annotations, answer the following:
-  - Briefly discuss the main results of both of these analyses and what they might imply about the function of the factor we are interested in.
+For an SGE cluster, install `snakemake-executor-plugin-cluster-generic` and use the command at the top of `run_pipeline.sh`. Tool versions are pinned in `workflow/envs/`, and Snakemake installs them on first run.
 
-## Deliverables
+## Output
 
-1. Produce a heatmap of correlation values between samples.
-2. Generate a “fingerprint” plot using the deeptools plotFingerprint utility.
-3. Create a figure / table containing the number of peaks called in each replicate, and the number of reproducible peaks.
-4. A single BED file containing the reproducible peaks you determined from the experiment.
-5. Perform motif finding on your reproducible peaks.
-  - Create a single table / figure with the most interesting results.
-6. Perform a gene enrichment analysis on the annotated peaks using a well-validated gene enrichment tool.
-  - Create a single table / figure with the most interesting results.
-7. Produce a figure that displays the proportions of where the factor of interest is binding (Promoter, Intergenic, Intron, Exon, TTS, etc.)
+| Path | What it is |
+|---|---|
+| `results/peaks/reproducible.bed` | Peaks found in at least `min_replicates` IP samples |
+| `results/annotation/reproducible.txt` | Nearest gene and genomic feature for each peak |
+| `results/motifs/reproducible/` | Known and de novo motifs. Set `motifs: false` to skip |
+| `results/plots/fingerprint.png` | IP curves should bend away from input curves |
+| `results/plots/correlation.png` | Spearman correlation between samples |
+| `results/qc/frip.tsv` | Fraction of reads in peaks |
 
+## Blacklist
+
+The widely used ENCODE mouse blacklist is in mm10 coordinates and this genome is GRCm39 (mm39). Convert it with UCSC liftOver, then set `blacklist` in the config. It is off by default, because filtering with the wrong build removes the wrong regions.
+
+## Status of the original results
+
+`report/` holds the 2024 write-up and its figures. They came from the earlier version of this workflow and should be regenerated before anyone relies on them:
+
+- **Peaks were called without the input control.** The input directory was passed to `findPeaks` without `-i`, and HOMER ignores it there.
+- **Genome builds were mixed.** Reads were aligned to mm39, but the blacklist and annotation used mm10.
+- **Sample correlation was 1.00 for every pair**, IP and input included. That usually means a few extreme bins dominate Pearson correlation, so it says nothing about replicate quality.
+- **Peak counts do not add up.** The report lists 17,623 reproducible peaks and 17,989 after blacklist filtering, but filtering can only lower the count.
+
+## Test it
+
+This simulates a small genome with 38 known sites, runs everything, and checks the peaks:
+
+```bash
+python tests/make_toy_data.py toy
+snakemake -s workflow/Snakefile --configfile toy/config.yaml --cores 2 --software-deployment-method conda
+python tests/make_toy_data.py toy --check
+```

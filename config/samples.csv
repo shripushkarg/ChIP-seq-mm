@@ -1,0 +1,5 @@
+sample,fastq,control
+IP_rep1,samples/IP_rep1.fastq.gz,CTL_rep1
+CTL_rep1,samples/CTL_rep1.fastq.gz,
+IP_rep2,samples/IP_rep2.fastq.gz,CTL_rep2
+CTL_rep2,samples/CTL_rep2.fastq.gz,
