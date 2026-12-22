@@ -1,0 +1,370 @@
+"""ChIP-seq (single-end, with input controls): FASTQ -> bowtie2 -> HOMER peaks -> motifs."""
+import pandas as pd
+from snakemake.utils import min_version
+
+min_version("8.0")
+
+configfile: "config/config.yaml"
+
+samples = pd.read_csv(config["samples"], dtype=str, keep_default_na=False).set_index("sample", drop=False)
+if samples.index.duplicated().any():
+    raise ValueError("sample names must be unique")
+
+OUT = config["outdir"]
+SAMPLES = samples.index.tolist()
+BLACKLIST = config.get("blacklist") or []
+IP = samples.index[samples["control"] != ""].tolist()
+if not IP:
+    raise ValueError("no IP samples: fill the 'control' column with each IP's input sample")
+unknown = set(samples["control"]) - set(SAMPLES) - {""}
+if unknown:
+    raise ValueError(f"control samples not in the sheet: {unknown}")
+if len(IP) < config["min_replicates"]:
+    raise ValueError("min_replicates is larger than the number of IP samples")
+
+
+wildcard_constraints:
+    sample="|".join(SAMPLES),
+
+
+rule all:
+    input:
+        f"{OUT}/peaks/reproducible.bed",
+        f"{OUT}/annotation/reproducible.txt",
+        f"{OUT}/motifs/reproducible" if config["motifs"] else [],
+        f"{OUT}/plots/fingerprint.png",
+        f"{OUT}/plots/correlation.png",
+        f"{OUT}/plots/tss_profile.png",
+        f"{OUT}/qc/frip.tsv",
+        f"{OUT}/multiqc/multiqc_report.html",
+
+
+rule reference:
+    output:
+        fasta=f"{OUT}/reference/genome.fa",
+        fai=f"{OUT}/reference/genome.fa.fai",
+        gtf=f"{OUT}/reference/annotation.gtf",
+        genes=f"{OUT}/reference/genes.bed",
+    params:
+        fasta=config["genome"]["fasta"],
+        gtf=config["genome"]["gtf"],
+    log:
+        f"{OUT}/logs/reference.log",
+    conda:
+        "envs/align.yaml"
+    shell:
+        r"""
+        exec 2> {log}
+        get() {{ case "$1" in http*|ftp*) curl -fsSL --retry 3 "$1" ;; *) cat "$1" ;; esac; }}
+        plain() {{ case "$1" in *.gz) gunzip -c ;; *) cat ;; esac; }}
+        get "{params.fasta}" | plain "{params.fasta}" > {output.fasta}
+        get "{params.gtf}" | plain "{params.gtf}" > {output.gtf}
+        samtools faidx {output.fasta}
+        awk 'BEGIN{{FS=OFS="\t"}} $3=="gene" {{split($9,a,"\""); print $1,$4-1,$5,a[2],0,$7}}' {output.gtf} > {output.genes}
+        """
+
+
+rule bowtie2_index:
+    input:
+        rules.reference.output.fasta,
+    output:
+        multiext(f"{OUT}/reference/genome", ".1.bt2", ".2.bt2", ".3.bt2", ".4.bt2", ".rev.1.bt2", ".rev.2.bt2"),
+    params:
+        prefix=f"{OUT}/reference/genome",
+    threads: 16
+    log:
+        f"{OUT}/logs/bowtie2_index.log",
+    conda:
+        "envs/align.yaml"
+    shell:
+        "bowtie2-build --threads {threads} {input} {params.prefix} > {log} 2>&1"
+
+
+rule fastp:
+    input:
+        lambda w: samples.at[w.sample, "fastq"],
+    output:
+        fq=temp(f"{OUT}/trimmed/{{sample}}.fastq.gz"),
+        json=f"{OUT}/fastp/{{sample}}.fastp.json",
+        html=f"{OUT}/fastp/{{sample}}.fastp.html",
+    threads: 4
+    log:
+        f"{OUT}/logs/fastp/{{sample}}.log",
+    conda:
+        "envs/align.yaml"
+    shell:
+        "fastp -w {threads} -i {input} -o {output.fq} --length_required 25 -j {output.json} -h {output.html} 2> {log}"
+
+
+rule align:
+    input:
+        fq=rules.fastp.output.fq,
+        index=rules.bowtie2_index.output,
+    output:
+        bam=temp(f"{OUT}/bam/{{sample}}.namesorted.bam"),
+        stats=f"{OUT}/qc/{{sample}}.bowtie2.txt",
+    params:
+        index=rules.bowtie2_index.params.prefix,
+    threads: 16
+    conda:
+        "envs/align.yaml"
+    shell:
+        "bowtie2 --very-sensitive -p {threads} -x {params.index} -U {input.fq} 2> {output.stats} "
+        "| samtools view -b -o {output.bam} -"
+
+
+rule filter_bam:
+    """Sort, remove duplicates, then keep confident reads off the mitochondrial genome."""
+    input:
+        rules.align.output.bam,
+    output:
+        bam=f"{OUT}/bam/{{sample}}.filtered.bam",
+        bai=f"{OUT}/bam/{{sample}}.filtered.bam.bai",
+        markdup=f"{OUT}/qc/{{sample}}.markdup.txt",
+        raw=f"{OUT}/qc/{{sample}}.raw.flagstat.txt",
+        filtered=f"{OUT}/qc/{{sample}}.filtered.flagstat.txt",
+    params:
+        flags="-F 1796",
+        mito=config["mito_contig"],
+    threads: 4
+    log:
+        f"{OUT}/logs/filter/{{sample}}.log",
+    conda:
+        "envs/align.yaml"
+    shell:
+        """
+        exec 2> {log}
+        tmp=$(mktemp -d)
+        trap 'rm -rf "$tmp"' EXIT
+        cat {input} | samtools sort -@ {threads} -T $tmp/s -o $tmp/sorted.bam -
+        samtools markdup -@ {threads} -s -f {output.markdup} -T $tmp/d $tmp/sorted.bam $tmp/dup.bam
+        samtools flagstat $tmp/dup.bam > {output.raw}
+        samtools view -b -q 30 {params.flags} -e 'rname != "{params.mito}"' -o {output.bam} $tmp/dup.bam
+        samtools index {output.bam}
+        samtools flagstat {output.bam} > {output.filtered}
+        """
+
+
+rule tag_directory:
+    input:
+        rules.filter_bam.output.bam,
+    output:
+        directory(f"{OUT}/tags/{{sample}}"),
+    log:
+        f"{OUT}/logs/tags/{{sample}}.log",
+    conda:
+        "envs/homer.yaml"
+    shell:
+        "makeTagDirectory {output} {input} 2> {log}"
+
+
+rule call_peaks:
+    input:
+        ip=rules.tag_directory.output,
+        control=lambda w: f"{OUT}/tags/{samples.at[w.sample, 'control']}",
+    output:
+        txt=f"{OUT}/peaks/raw/{{sample}}.homer.txt",
+        bed=f"{OUT}/peaks/raw/{{sample}}.bed",
+    params:
+        gsize=config["genome"]["effective_size"],
+    log:
+        f"{OUT}/logs/findPeaks/{{sample}}.log",
+    conda:
+        "envs/homer.yaml"
+    shell:
+        # The control must follow -i. Passed positionally, HOMER does not use it.
+        """
+        findPeaks {input.ip} -style factor -gsize {params.gsize} -i {input.control} -o {output.txt} 2> {log}
+        pos2bed.pl {output.txt} 2>> {log} | sed '/^#/d' | sort -k1,1 -k2,2n > {output.bed}
+        """
+
+
+rule filter_blacklist:
+    input:
+        peaks=rules.call_peaks.output.bed,
+        blacklist=BLACKLIST,
+    output:
+        f"{OUT}/peaks/{{sample}}.bed",
+    conda:
+        "envs/peaks.yaml"
+    shell:
+        """
+        if [ -n "{input.blacklist}" ]; then
+            bedtools intersect -v -a {input.peaks} -b {input.blacklist} > {output}
+        else
+            cp {input.peaks} {output}
+        fi
+        """
+
+
+rule frip:
+    """Fraction of reads in peaks: the quickest check that enrichment worked."""
+    input:
+        bam=rules.filter_bam.output.bam,
+        peaks=rules.filter_blacklist.output,
+    output:
+        f"{OUT}/qc/{{sample}}.frip.tsv",
+    conda:
+        "envs/peaks.yaml"
+    shell:
+        """
+        total=$(samtools view -c {input.bam})
+        inside=$(bedtools intersect -u -abam {input.bam} -b {input.peaks} | samtools view -c -)
+        printf 'Sample\tFRiP\tPeaks\n%s\t%s\t%s\n' {wildcards.sample} \
+            "$(awk -v a=$inside -v b=$total 'BEGIN{{printf "%.4f", b ? a/b : 0}}')" "$(wc -l < {input.peaks})" > {output}
+        """
+
+
+rule reproducible_peaks:
+    """Merge peaks across IP samples; keep regions called in at least min_replicates of them."""
+    input:
+        expand(rules.filter_blacklist.output, sample=IP),
+    output:
+        f"{OUT}/peaks/reproducible.bed",
+    params:
+        min_replicates=config["min_replicates"],
+    conda:
+        "envs/peaks.yaml"
+    shell:
+        """
+        for f in {input}; do cut -f1-3 $f | sed "s|$|\t$(basename $f .bed)|"; done \
+            | sort -k1,1 -k2,2n | bedtools merge -i - -c 4 -o count_distinct,distinct \
+            | awk 'BEGIN{{FS=OFS="\t"}} $4 >= {params.min_replicates} {{print $1,$2,$3,"region_" ++n,$4,"."}}' > {output}
+        """
+
+
+rule bigwig:
+    input:
+        bam=rules.filter_bam.output.bam,
+        bai=rules.filter_bam.output.bai,
+    output:
+        f"{OUT}/bigwig/{{sample}}.bw",
+    threads: 8
+    log:
+        f"{OUT}/logs/bigwig/{{sample}}.log",
+    conda:
+        "envs/deeptools.yaml"
+    shell:
+        "bamCoverage -b {input.bam} -o {output} -p {threads} --binSize 10 --normalizeUsing CPM --extendReads {config[fragment_length]} 2> {log}"
+
+
+rule tss_profile:
+    input:
+        bw=expand(rules.bigwig.output, sample=IP),
+        genes=rules.reference.output.genes,
+    output:
+        matrix=f"{OUT}/plots/tss_matrix.gz",
+        plot=f"{OUT}/plots/tss_profile.png",
+    threads: 8
+    log:
+        f"{OUT}/logs/tss_profile.log",
+    conda:
+        "envs/deeptools.yaml"
+    shell:
+        """
+        computeMatrix reference-point --referencePoint TSS -b 2000 -a 2000 --skipZeros -p {threads} \
+            -S {input.bw} -R {input.genes} -o {output.matrix} 2> {log}
+        plotProfile -m {output.matrix} --perGroup -o {output.plot} 2>> {log}
+        """
+
+
+rule fingerprint:
+    input:
+        bam=expand(rules.filter_bam.output.bam, sample=SAMPLES),
+        bai=expand(rules.filter_bam.output.bai, sample=SAMPLES),
+    output:
+        plot=f"{OUT}/plots/fingerprint.png",
+        metrics=f"{OUT}/qc/fingerprint.txt",
+    params:
+        labels=SAMPLES,
+    threads: 8
+    log:
+        f"{OUT}/logs/fingerprint.log",
+    conda:
+        "envs/deeptools.yaml"
+    shell:
+        "plotFingerprint -b {input.bam} --labels {params.labels} -p {threads} --skipZeros "
+        "-o {output.plot} --outQualityMetrics {output.metrics} 2> {log}"
+
+
+rule correlation:
+    input:
+        expand(rules.bigwig.output, sample=SAMPLES),
+    output:
+        npz=f"{OUT}/plots/correlation.npz",
+        plot=f"{OUT}/plots/correlation.png",
+        matrix=f"{OUT}/qc/correlation.tsv",
+    params:
+        labels=SAMPLES,
+        blacklist=f"--blackListFileName {BLACKLIST}" if BLACKLIST else "",
+    threads: 8
+    log:
+        f"{OUT}/logs/correlation.log",
+    conda:
+        "envs/deeptools.yaml"
+    shell:
+        # Pearson is dominated by a few extreme repeat bins and can read 1.00 for every pair.
+        # Spearman with outliers removed shows whether IP and input actually differ.
+        """
+        multiBigwigSummary bins -b {input} --labels {params.labels} {params.blacklist} --binSize {config[correlation_bin]} \
+            -p {threads} -o {output.npz} 2> {log}
+        plotCorrelation -in {output.npz} --corMethod spearman --whatToPlot heatmap --skipZeros --removeOutliers \
+            --plotNumbers --colorMap RdYlBu_r -o {output.plot} --outFileCorMatrix {output.matrix} 2>> {log}
+        """
+
+
+rule annotate_peaks:
+    input:
+        peaks=rules.reproducible_peaks.output,
+        fasta=rules.reference.output.fasta,
+        gtf=rules.reference.output.gtf,
+    output:
+        f"{OUT}/annotation/reproducible.txt",
+    log:
+        f"{OUT}/logs/annotate/reproducible.log",
+    conda:
+        "envs/homer.yaml"
+    shell:
+        "annotatePeaks.pl {input.peaks} {input.fasta} -gtf {input.gtf} > {output} 2> {log}"
+
+
+rule motifs:
+    input:
+        peaks=rules.reproducible_peaks.output,
+        fasta=rules.reference.output.fasta,
+    output:
+        directory(f"{OUT}/motifs/reproducible"),
+    threads: 8
+    log:
+        f"{OUT}/logs/motifs/reproducible.log",
+    conda:
+        "envs/homer.yaml"
+    shell:
+        # Without -preparsedDir HOMER writes next to the genome and parallel jobs collide.
+        "findMotifsGenome.pl {input.peaks} {input.fasta} {output} -size 200 -mask -p {threads} "
+        "-preparsedDir {output}/preparsed > {log} 2>&1"
+
+
+rule multiqc:
+    input:
+        expand(rules.fastp.output.json, sample=SAMPLES),
+        expand(rules.align.output.stats, sample=SAMPLES),
+        expand(rules.filter_bam.output.raw, sample=SAMPLES),
+        expand(rules.filter_bam.output.filtered, sample=SAMPLES),
+    output:
+        f"{OUT}/multiqc/multiqc_report.html",
+    log:
+        f"{OUT}/logs/multiqc.log",
+    conda:
+        "envs/multiqc.yaml"
+    shell:
+        "multiqc --force -o $(dirname {output}) -n $(basename {output}) {input} 2> {log}"
+
+
+rule frip_table:
+    input:
+        expand(rules.frip.output, sample=IP),
+    output:
+        f"{OUT}/qc/frip.tsv",
+    shell:
+        "awk 'FNR > 1 || NR == 1' {input} > {output}"

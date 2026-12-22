@@ -1,0 +1,16 @@
+samples: config/samples.csv
+outdir: results
+
+genome:
+  # A URL (downloaded once) or a local path, .gz or plain. Use the same build for all of these.
+  fasta: https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_mouse/release_M34/GRCm39.primary_assembly.genome.fa.gz
+  gtf: https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_mouse/release_M34/gencode.vM34.primary_assembly.annotation.gtf.gz
+  effective_size: 2.65e9
+mito_contig: chrM
+# The ENCODE mouse blacklist is mm10. This genome is GRCm39 (mm39), so lift the file over first,
+# then put its path here. Filtering mm39 peaks with mm10 coordinates removes the wrong regions.
+blacklist: null
+min_replicates: 2     # keep peaks called in at least this many IP samples
+fragment_length: 200
+correlation_bin: 10000
+motifs: true
